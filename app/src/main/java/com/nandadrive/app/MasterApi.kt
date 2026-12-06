@@ -17,10 +17,16 @@ object MasterApi {
             put("method", method)
             put("args", args)
         }
-        val json = post(webUrl, payload)
+        val json = try {
+            post(webUrl, payload)
+        } catch (e: MasterApiException) {
+            throw MasterApiException("[$method] ${e.message}", e.isAuth)
+        }
         if (!json.optBoolean("ok", false)) {
             val err = json.optString("error", "").ifBlank { "API $method gagal" }
-            throw MasterApiException(err, err.trimStart().startsWith("AUTH:", ignoreCase = true))
+            val isAuth = err.trimStart().startsWith("AUTH:", ignoreCase = true)
+            // Sertakan nama method + respons mentah agar sumber "Unauthorized" bisa dilacak.
+            throw MasterApiException("[$method] $err | raw=" + json.toString().take(200), isAuth)
         }
         return json
     }
@@ -40,10 +46,11 @@ object MasterApi {
             val stream = if (code >= 400) conn.errorStream else conn.inputStream
             val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty().trim()
             if (text.isEmpty()) throw MasterApiException("Respons kosong dari Master (HTTP $code)", false)
+            val host = conn.url.host
             if (!text.startsWith("{")) {
                 throw MasterApiException(
-                    "Master tidak membalas JSON (HTTP $code). Pastikan deployment Web App: " +
-                        "Execute as = Me, Who has access = Anyone, dan URL /exec benar.",
+                    "Master tidak membalas JSON (HTTP $code, host $host). Isi: " + text.take(150).replace("\n", " ") +
+                        " | Pastikan deployment: Execute as = Me, Who has access = Anyone.",
                     false
                 )
             }

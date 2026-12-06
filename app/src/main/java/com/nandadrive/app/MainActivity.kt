@@ -479,8 +479,9 @@ class MainActivity : AppCompatActivity() {
                 if (dev.isNotBlank()) {
                     BackupPrefs.saveDeviceToken(this, dev, sessionToken)
                 }
-            } catch (_: Exception) {
-                // Diam-diam: jika Master belum diperbarui, backup tetap memakai token sesi.
+            } catch (e: Exception) {
+                // Jika Master belum diperbarui, backup tetap memakai token sesi; alasan disimpan untuk ditampilkan.
+                BackupPrefs.saveLastStatus(this, "Penukaran token perangkat gagal: ${e.message}")
             } finally {
                 exchanging = false
             }
