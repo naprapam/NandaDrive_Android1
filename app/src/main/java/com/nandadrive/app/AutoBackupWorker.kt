@@ -3,7 +3,12 @@ package com.nandadrive.app
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.MediaStore
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import android.os.Build
 import android.util.Base64
 import android.util.Log
@@ -33,56 +38,126 @@ class AutoBackupWorker(
         private const val CHUNK_SIZE = 4 * 1024 * 1024 // 4 MB
         private const val SMALL_FILE_LIMIT = 4 * 1024 * 1024 // 4 MB
 
+        private const val TRIGGER_WORK_NAME = "nanda_drive_new_file_trigger"
+        private const val RUN_WORK_NAME = "nanda_drive_backup_run"
+
+        /** Satu proses backup pada satu waktu, apa pun pemicunya (jadwal, file baru, manual). */
+        private val RUN_LOCK = Mutex()
+
+        private fun constraints(context: Context): Constraints {
+            val networkType = if (BackupPrefs.isWifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED
+            return Constraints.Builder().setRequiredNetworkType(networkType).build()
+        }
+
+        /** Jadwal berkala (tiap jam) + pemantau file baru. */
         fun schedule(context: Context) {
             if (!BackupPrefs.isBackupEnabled(context) || BackupPrefs.getFolderUris(context).isEmpty()) {
                 cancel(context)
                 return
             }
-            val networkType = if (BackupPrefs.isWifiOnly(context)) {
-                NetworkType.UNMETERED
-            } else {
-                NetworkType.CONNECTED
-            }
-
-            val constraints = Constraints.Builder()
-                .setRequiredNetworkType(networkType)
-                .build()
-
             val request = PeriodicWorkRequestBuilder<AutoBackupWorker>(1, TimeUnit.HOURS)
-                .setConstraints(constraints)
+                .setConstraints(constraints(context))
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
                 .build()
-
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
-                WORK_NAME,
-                ExistingPeriodicWorkPolicy.UPDATE,
-                request
+                WORK_NAME, ExistingPeriodicWorkPolicy.UPDATE, request
+            )
+            armTrigger(context)
+        }
+
+        /** Pemicu: dijalankan sistem ketika ada file baru/berubah di penyimpanan, walau aplikasi tertutup. */
+        fun armTrigger(context: Context) {
+            val c = Constraints.Builder()
+                .setRequiredNetworkType(if (BackupPrefs.isWifiOnly(context)) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .addContentUriTrigger(MediaStore.Files.getContentUri("external"), true)
+                .setTriggerContentUpdateDelay(30, TimeUnit.SECONDS) // tunggu file selesai ditulis
+                .setTriggerContentMaxDelay(2, TimeUnit.MINUTES)
+                .build()
+            val req = OneTimeWorkRequestBuilder<TriggerWorker>().setConstraints(c).build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                TRIGGER_WORK_NAME, ExistingWorkPolicy.REPLACE, req
             )
         }
 
-        fun runNow(context: Context) {
+        /** Antrekan satu kali jalan; berurutan, tidak pernah bersamaan. */
+        fun enqueueRun(context: Context) {
             val req = OneTimeWorkRequestBuilder<AutoBackupWorker>()
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .build()
-                )
+                .setConstraints(constraints(context))
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
-                ONE_TIME_WORK_NAME,
-                ExistingWorkPolicy.REPLACE,
-                req
+                RUN_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, req
             )
         }
 
+        fun runNow(context: Context) = enqueueRun(context)
+
         fun cancel(context: Context) {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            val wm = WorkManager.getInstance(context)
+            wm.cancelUniqueWork(WORK_NAME)
+            wm.cancelUniqueWork(TRIGGER_WORK_NAME)
         }
     }
 
     private val remoteFolderCache = mutableMapOf<String, String>()
 
+    /** parentId -> kumpulan "nama(huruf kecil)|ukuran" file yang sudah ada di server. */
+    private val remoteFiles = mutableMapOf<String, MutableSet<String>>()
+
+    private fun remoteHas(webUrl: String, token: String, parentId: String, name: String, size: Long): Boolean {
+        val set = remoteFiles.getOrPut(parentId) {
+            val res = callMasterApi(webUrl, token, "list", JSONArray().apply {
+                put("mydrive"); put(parentId); put("")
+            })
+            val items = res.optJSONArray("result") ?: JSONArray()
+            val out = mutableSetOf<String>()
+            for (i in 0 until items.length()) {
+                val it = items.optJSONObject(i) ?: continue
+                if (it.optString("type") == "file") {
+                    out.add(it.optString("name").lowercase() + "|" + it.optLong("size"))
+                }
+            }
+            out
+        }
+        return set.contains(name.lowercase() + "|" + size)
+    }
+
+    private fun rememberRemote(parentId: String, name: String, size: Long) {
+        remoteFiles[parentId]?.add(name.lowercase() + "|" + size)
+    }
+
+    override suspend fun getForegroundInfo(): ForegroundInfo = foregroundInfo("Mencadangkan perangkat…")
+
+    private fun foregroundInfo(text: String): ForegroundInfo {
+        ensureNotificationChannel(applicationContext)
+        val n = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("Nanda Drive")
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIF_ID + 1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIF_ID + 1, n)
+        }
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        // Jalan sebagai foreground service + wake lock agar tidak dihentikan saat layar mati.
+        try { setForeground(foregroundInfo("Mencadangkan perangkat…")) } catch (_: Exception) { }
+        val pm = applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NandaDrive:backup")
+        try {
+            wl.acquire(60 * 60 * 1000L)
+            RUN_LOCK.withLock { runBackup() }
+        } finally {
+            if (wl.isHeld) wl.release()
+        }
+    }
+
+    private suspend fun runBackup(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
         val token = BackupPrefs.getBackupToken(ctx)
         val webUrl = BackupPrefs.getWebUrl(ctx)
@@ -137,7 +212,7 @@ class AutoBackupWorker(
                 }
 
                 val remoteSubId = ensureRemoteFolder(webUrl, token, deviceFolderId, folderLabel)
-                val stats = syncDirectory(ctx, webUrl, token, rootDoc, remoteSubId)
+                val stats = syncDirectory(ctx, webUrl, token, rootDoc, remoteSubId, uriStr, "")
                 uploadedCount += stats.uploaded
                 skippedExisting += stats.skippedExisting
                 errors.addAll(stats.errors)
@@ -188,7 +263,9 @@ class AutoBackupWorker(
         webUrl: String,
         token: String,
         dir: DocumentFile,
-        remoteParentId: String
+        remoteParentId: String,
+        sourceKey: String,
+        relPath: String
     ): SyncStats {
         val stats = SyncStats()
         val children = try {
@@ -209,7 +286,7 @@ class AutoBackupWorker(
                 }
                 try {
                     val subRemoteId = ensureRemoteFolder(webUrl, token, remoteParentId, childName)
-                    val subStats = syncDirectory(ctx, webUrl, token, child, subRemoteId)
+                    val subStats = syncDirectory(ctx, webUrl, token, child, subRemoteId, sourceKey, "$relPath/$childName")
                     stats.uploaded += subStats.uploaded
                     stats.skippedExisting += subStats.skippedExisting
                     stats.errors.addAll(subStats.errors)
@@ -222,10 +299,17 @@ class AutoBackupWorker(
             } else if (child.isFile) {
                 val size = child.length().coerceAtLeast(0L)
                 if (size == 0L) continue
-                val mod = child.lastModified()
-                val sig = "${child.uri}|$size|$mod"
+                val ledger = BackupLedger.get(ctx)
+                val sig = "$sourceKey|$relPath/$childName|$size"
 
-                if (BackupPrefs.isAlreadyBackedUp(ctx, sig)) {
+                // 1) Sudah tercatat di perangkat -> lewati.
+                if (ledger.has(sig)) {
+                    stats.skippedExisting++
+                    continue
+                }
+                // 2) Sudah ada di server (nama + ukuran sama) -> catat & lewati, jangan unggah lagi.
+                if (remoteHas(webUrl, token, remoteParentId, childName, size)) {
+                    ledger.add(sig)
                     stats.skippedExisting++
                     continue
                 }
@@ -238,7 +322,8 @@ class AutoBackupWorker(
                 try {
                     val ok = uploadDocumentFile(ctx, webUrl, token, remoteParentId, child, childName, mime, size)
                     if (ok) {
-                        BackupPrefs.markBackedUp(ctx, sig)
+                        ledger.add(sig)
+                        rememberRemote(remoteParentId, childName, size)
                         stats.uploaded++
                     } else {
                         stats.errors.add("Gagal upload '$childName'")

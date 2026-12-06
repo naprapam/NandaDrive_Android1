@@ -23,3 +23,9 @@ Project Android Studio (Kotlin) siap build menjadi `.apk` menggunakan **GitHub A
 - **Token 12 jam**: token sesi web habis tiap 12 jam, sedangkan backup jalan tiap jam. Master kini punya `issueDeviceToken` (90 hari, hanya untuk backup) dan aplikasi menukarnya otomatis setelah login.
 - **File > 4 MB**: sebelumnya selalu gagal ("Metadata sesi resumable kosong"); diperbaiki, dan upload chunk memakai `setFixedLengthStreamingMode`.
 - **Download file** dari WebView sekarang disimpan ke folder Download lewat jembatan native `saveFile`.
+
+## Catatan v10
+- **Tanpa duplikat**: file dicatat di database SQLite lokal (folder + path relatif + ukuran) dan, sebelum mengunggah, daftar file di server dicek (nama + ukuran). Semua pemicu berjalan berurutan (satu proses pada satu waktu).
+- **Pemicu file baru**: WorkManager content-URI trigger pada MediaStore, ditambah jadwal tiap jam.
+- **Layar mati**: backup berjalan sebagai foreground service + wake lock. Aktifkan juga menu "Izinkan Backup Saat Layar Mati".
+- **UI**: Index.html di Master memakai desain Index_suka.html.

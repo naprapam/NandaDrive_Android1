@@ -85,6 +85,8 @@ class MainActivity : AppCompatActivity() {
             storagePermLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
 
+        if (BackupPrefs.isBackupEnabled(this)) AutoBackupWorker.schedule(this) // pastikan pemantau file baru aktif
+
         webView = findViewById(R.id.webView)
         progressBar = findViewById(R.id.progressBar)
 
@@ -381,6 +383,7 @@ class MainActivity : AppCompatActivity() {
             "Jalankan Backup Sekarang",
             "Status Backup Terakhir (${if (token.isNotBlank()) "Login OK" else "Belum Login"})",
             "Hapus Daftar Folder Backup",
+            "Izinkan Backup Saat Layar Mati (Optimasi Baterai)",
             "Ubah URL Web App",
             "Keluar Aplikasi"
         )
@@ -404,11 +407,28 @@ class MainActivity : AppCompatActivity() {
                         BackupPrefs.clearAllFolders(this)
                         Toast.makeText(this, "Daftar folder backup dikosongkan", Toast.LENGTH_SHORT).show()
                     }
-                    5 -> promptChangeUrl()
-                    6 -> finish()
+                    5 -> requestIgnoreBatteryOptimizations()
+                    6 -> promptChangeUrl()
+                    7 -> finish()
                 }
             }
             .show()
+    }
+
+    private fun requestIgnoreBatteryOptimizations() {
+        val pm = getSystemService(POWER_SERVICE) as android.os.PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(this, "Sudah diizinkan berjalan di latar belakang", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$packageName"))
+            )
+        } catch (_: Exception) {
+            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
     }
 
     private fun showLastBackupStatusDialog() {
